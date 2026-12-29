@@ -1,0 +1,150 @@
+# Builds a 32-bit RoF2 MacroQuest with MQ2Mono (for E3 Next) and MQ2ClassicSpellFX.
+# Every source below is public and pinned to one exact version.
+name: Build MacroQuest with ClassicSpellFX
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  MQ_SHA: 5f8a6eea0284629ddd256af1a38c89c227c9fbcd
+  EQLIB_SHA: ef037e896cfdd34163f33e460f61cfd51334becb
+  BUNDLE_SHA: 2426033f66720e71c8d9acc2d140035031236428
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 350
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Get MacroQuest
+        run: |
+          git config --global core.longpaths true
+          git clone --quiet https://github.com/macroquest/macroquest.git mq
+          if ($LASTEXITCODE) { exit 1 }
+          git -C mq checkout --quiet $env:MQ_SHA
+          if ($LASTEXITCODE) { exit 1 }
+          Set-Location mq
+          git -c submodule."src/eqlib".update=none submodule update --init --recursive --depth=1
+          if ($LASTEXITCODE) { exit 1 }
+          git submodule update --init src/eqlib
+          if ($LASTEXITCODE) { exit 1 }
+          git -C src/eqlib fetch --quiet origin emu-rof2
+          git -C src/eqlib checkout --quiet $env:EQLIB_SHA
+          if ($LASTEXITCODE) { exit 1 }
+
+      - name: Get the plugins
+        run: |
+          $repos = @'
+          RekkasGit/MQ2Mono 5eeda5ec30d3677f52d1cd96c952481f3c220fb2
+          jalavoy/MQ2ClassicSpellFX 024a75cf7e1911f04d79a9fdfa91d77468149c6e
+          RekkasGit/MQ2HotkeyCasting 7a01f6e20879ba83c93498942382bd0b740ea471
+          RedGuides/MQ2Cast 604fdd19f6a58961e0138f3ab75515d1d8808b9c
+          RedGuides/MQ2MoveUtils 8cb1b2f4e47f037db6ddb18845ccfafa8caf743e
+          RedGuides/MQ2Twist 79d0b20c0589481e350a027b69e01de21077bb55
+          RedGuides/MQ2NetBots a987d54d4b53638a4cf635b797251f453f9437ba
+          RedGuides/MQ2AdvPath 9040bfd030ea87c1dd5147b86583478f0ea027ff
+          RedGuides/MQ2Exchange 2f43ef644f5b958e5756d8c7086e68f69d80e966
+          RedGuides/MQ2Debuffs 5c0830fa38ad851406b5e2d8e1d5306db06cc2f9
+          RedGuides/MQ2LinkDB a7de4dd0b9354b22e232c62e8d5343838875688c
+          RedGuides/MQ2GroupInfo de628d3837911d465c3cdca617e103034aba1d81
+          brainiac/MQ2Nav 8513d189f96d1b8ada9435456be34f0ec855f22b
+          '@ -split "\r?\n" | ForEach-Object { $_.Trim() } | Where-Object { $_ }
+          foreach ($line in $repos) {
+            $repo, $sha = $line -split ' '
+            $name = ($repo -split '/')[1]
+            $dir = "mq/plugins/$name"
+            git init --quiet $dir
+            git -C $dir fetch --quiet --depth 1 "https://github.com/$repo.git" $sha
+            if ($LASTEXITCODE) { Write-Error "Could not download $repo"; exit 1 }
+            git -C $dir checkout --quiet FETCH_HEAD
+            if ($LASTEXITCODE) { exit 1 }
+            Write-Host "Got $name"
+          }
+          # Only the MQ2Nav plugin is needed, not its map making tools.
+          Remove-Item -Recurse -Force mq/plugins/MQ2Nav/meshgen, mq/plugins/MQ2Nav/cli
+
+      - name: Restore libraries from an earlier run
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            mq/contrib/vcpkg/installed
+            mq/contrib/vcpkg/vcpkg.exe
+            mq/contrib/vcpkg-overlays/msbuild/vcpkg_mq_last_bootstrap-x86.txt
+          key: libs-x86-${{ github.run_id }}
+          restore-keys: |
+            libs-x86-
+
+      - name: Set up the compiler
+        uses: microsoft/setup-msbuild@v2
+        with:
+          msbuild-architecture: x64
+
+      - name: Build MacroQuest
+        run: |
+          msbuild mq/src/MacroQuest.sln /NoLogo /Verbosity:minimal /p:Configuration=Release /p:Platform=Win32 /p:PreferredToolArchitecture=x64
+          exit $LASTEXITCODE
+
+      - name: Build the plugins
+        run: |
+          $built = @()
+          $failed = @()
+          foreach ($dir in Get-ChildItem mq/plugins -Directory) {
+            $name = $dir.Name
+            $proj = Join-Path $dir.FullName "$name.vcxproj"
+            if ($name -eq 'MQ2Nav') { $proj = Join-Path $dir.FullName 'plugin/MQ2Nav.vcxproj' }
+            if (-not (Test-Path $proj)) { continue }
+            Write-Host "::group::$name"
+            msbuild $proj /NoLogo /Verbosity:minimal /p:Configuration=Release /p:Platform=Win32 /p:PreferredToolArchitecture=x64 "/p:SolutionDir=$PWD\mq\src\"
+            $code = $LASTEXITCODE
+            Write-Host "::endgroup::"
+            if ($code -eq 0) { $built += $name } else { $failed += $name }
+          }
+          $report = @("Built: $($built -join ', ')", "Failed: $(if ($failed) { $failed -join ', ' } else { 'none' })")
+          $report | Set-Content plugin-report.txt
+          $report | Add-Content $env:GITHUB_STEP_SUMMARY
+          $report | ForEach-Object { Write-Host $_ }
+          foreach ($need in 'MQ2Mono', 'MQ2ClassicSpellFX') {
+            if ($need -notin $built) { Write-Host "::error::$need did not build"; exit 1 }
+          }
+          exit 0
+
+      - name: Save libraries for the next run
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            mq/contrib/vcpkg/installed
+            mq/contrib/vcpkg/vcpkg.exe
+            mq/contrib/vcpkg-overlays/msbuild/vcpkg_mq_last_bootstrap-x86.txt
+          key: libs-x86-${{ github.run_id }}
+
+      - name: Put it together with E3 Next
+        run: |
+          git init --quiet E3Next_FX
+          git -C E3Next_FX fetch --quiet --depth 1 https://github.com/RekkasGit/E3NextAndMQNextBinary.git $env:BUNDLE_SHA
+          if ($LASTEXITCODE) { exit 1 }
+          git -C E3Next_FX checkout --quiet FETCH_HEAD
+          if ($LASTEXITCODE) { exit 1 }
+          Remove-Item -Recurse -Force E3Next_FX/.git
+          # The bundle's plugins were made for its older MacroQuest, so only ours go in.
+          Remove-Item -Force E3Next_FX/plugins/*.dll
+          robocopy mq\build\bin\release E3Next_FX /E /NFL /NDL /NJH /XD config /XF *.pdb *.lib *.exp *.ilk *.iobj *.ipdb
+          if ($LASTEXITCODE -ge 8) { exit 1 }
+          foreach ($f in 'MacroQuest.exe', 'MQ2Main.dll', 'eqlib.dll', 'imgui.dll', 'mono-2.0-sgen.dll', 'mono/macros/e3/E3.dll', 'plugins/MQ2Mono.dll', 'plugins/MQ2ClassicSpellFX.dll') {
+            if (-not (Test-Path "E3Next_FX/$f")) { Write-Host "::error::Missing $f"; exit 1 }
+          }
+          @("MacroQuest $env:MQ_SHA", "eqlib $env:EQLIB_SHA", "E3 Next bundle $env:BUNDLE_SHA") + (Get-Content plugin-report.txt) | Set-Content E3Next_FX/BUILD-INFO.txt
+          (Get-ChildItem E3Next_FX/plugins/*.dll).Name
+          exit 0
+
+      - name: Make the download
+        uses: actions/upload-artifact@v4
+        with:
+          name: E3Next_FX
+          path: E3Next_FX
+          if-no-files-found: error
